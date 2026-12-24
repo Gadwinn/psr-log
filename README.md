@@ -71,18 +71,19 @@ Context values are serialized safely regardless of type:
 | `string`, `int`, `float` | direct cast to string |
 | `bool` | `[true]` / `[false]` |
 | `null` | `[null]` |
-| `array` | JSON — fallback `[array(n)]` on encoding failure |
+| `array` | JSON, its objects and resources rendered as in this table — `[array(n)]` past 6 levels or on encoding failure |
 | `Throwable` | `[exception ClassName: message]` |
 | `Stringable` object | result of `__toString()` |
 | `DateTimeInterface` | RFC 3339 date, e.g. `2026-05-18T12:00:00+00:00` |
-| Other object | `[object ClassName]` |
+| Enum case | `ClassName::CaseName` |
+| Other object | `[object ClassName]`: its content is never written |
 | Anything else (resource…) | `[type]`, e.g. `[resource]` |
 
-A context value never throws nor raises a PHP error (PSR-3 §1.3).
+A context value never throws nor raises a PHP error (PSR-3 §1.3). Only the values the message refers to are converted.
 
 ### Exceptions
 
-Pass the exception in the `exception` context key, as PSR-3 recommends. The built-in outputs append its class, message, location and stack trace after the message:
+Pass the exception in the `exception` context key, as PSR-3 recommends. The built-in outputs append its class, message, location and stack trace after the message, on indented lines:
 
 ```php
 try {
@@ -92,8 +93,13 @@ try {
 }
 ```
 
-### `LogOutputFile` — built-in file output
+> The stack trace shows the beginning of the arguments when PHP keeps them. Set `zend.exception_ignore_args = On` in production, as `php.ini-production` does, or mark secrets with `#[\SensitiveParameter]`.
 
+### One entry, one line
+
+The built-in outputs write control characters as escape sequences (`\n`, `\x1B`), so a value sent by a user cannot forge another entry nor drive the terminal that displays the log. A custom output receives the message as is, and has to protect its own format.
+
+### `LogOutputFile` — built-in file output
 ```php
 use G\Log\Output\LogOutputFile;
 
@@ -105,7 +111,12 @@ $output = new LogOutputFile(
     filename: '/var/log/app.log',
     format: '[%2$s] %1$s — %3$s' . PHP_EOL
 );
+
+// Standard error, e.g. in a container
+$output = new LogOutputFile('php://stderr');
 ```
+
+The file is created with the permissions `0640` (third argument, `permissions`); an existing file keeps its own.
 
 ### `LogOutputErrorLog` — built-in `error_log()` output
 
@@ -162,7 +173,7 @@ $logger = new Logger(
 );
 ```
 
-Every registered output receives the same entry. There is no upper limit on the number of outputs.
+Every registered output receives the same entry. When one of them throws, the others still receive it and the failure is reported with `error_log()`: logging never interrupts the application.
 
 ### Custom output driver
 

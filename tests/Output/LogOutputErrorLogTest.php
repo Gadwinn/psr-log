@@ -72,4 +72,24 @@ final class LogOutputErrorLogTest extends TestCase
             unlink($tmpFile);
         }
     }
+
+    public function testAnEntryCannotForgeAnotherOne(): void
+    {
+        $tmpFile = (string) tempnam(sys_get_temp_dir(), 'log-test-');
+
+        try {
+            $output = new LogOutputErrorLog(LogOutputErrorLog::TYPE_FILE, $tmpFile, format: '%1$s: %2$s' . PHP_EOL);
+            $exception = new \RuntimeException("caf\u{E9} \u{C5}\u{2026}\nerror: forged");
+            $output->writeLog(LogLevel::INFO, "a\nerror: forged\x1B[2J", ['exception' => $exception]);
+
+            $lines = explode(PHP_EOL, rtrim((string) file_get_contents($tmpFile)));
+            $this->assertSame('info: a\nerror: forged\x1B[2J', $lines[0]);
+            $this->assertStringContainsString("caf\u{E9} \u{C5}\u{2026}", $lines[1]);
+            foreach (array_slice($lines, 1) as $line) {
+                $this->assertStringStartsWith('    ', $line);
+            }
+        } finally {
+            unlink($tmpFile);
+        }
+    }
 }
