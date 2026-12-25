@@ -477,12 +477,12 @@ final class LoggerTest extends TestCase
     public function testAnEnumIsNamed(): void
     {
         (new Logger(LogLevel::DEBUG, [$this->createSpy()]))->info('{a} {b}', [
-            'a' => \RoundingMode::HalfEven,
-            'b' => [\RoundingMode::HalfOdd, true, null],
+            'a' => \Random\IntervalBoundary::ClosedOpen,
+            'b' => [\Random\IntervalBoundary::OpenOpen, true, null],
         ]);
 
         $this->assertSame(
-            'RoundingMode::HalfEven ["RoundingMode::HalfOdd",true,null]',
+            'Random\IntervalBoundary::ClosedOpen ["Random\\\\IntervalBoundary::OpenOpen",true,null]',
             $this->captured[0]['message']
         );
     }
