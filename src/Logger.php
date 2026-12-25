@@ -9,6 +9,7 @@ use G\Log\Output\{LogOutputErrorLog, LogOutputInterface};
 use Psr\Log\{AbstractLogger, InvalidArgumentException, LogLevel};
 use Stringable;
 use Throwable;
+use UnitEnum;
 
 /**
  * PSR-3 logger with a minimum severity threshold and pluggable outputs.
@@ -29,7 +30,10 @@ class Logger extends AbstractLogger
         LogLevel::EMERGENCY,
     ];
 
-    protected const REGEX_KEY_NAME = '/^[\w\.\-]+$/';
+    protected const REGEX_PLACEHOLDER = '/\{([\w.\-]+)\}/';
+
+    /** Nesting level after which an array of the context is not detailed. */
+    protected const MAX_DEPTH = 6;
 
     /**
      * @var LogOutputInterface[]
@@ -82,14 +86,22 @@ class Logger extends AbstractLogger
         $messageInterpolated = self::interpolate((string) $message, $context);
 
         foreach ($this->logOutputs as $logOutput) {
-            $logOutput->writeLog($level, $messageInterpolated, $context);
+            try {
+                $logOutput->writeLog($level, $messageInterpolated, $context);
+            } catch (Throwable $exception) {
+                // The other outputs still have to receive the entry, and the
+                // application to go on: only report the failure.
+                $report = sprintf('%s failed: %s', get_debug_type($logOutput), $exception->getMessage());
+                error_log(preg_replace('/[\x00-\x1F\x7F]+/', ' ', $report) ?? '');
+            }
         }
     }
 
     /* --- */
 
     /**
-     * Interpolates context values into the message placeholders.
+     * Interpolates context values into the message placeholders. Only the values
+     * the message refers to are converted.
      *
      * @param string $message
      * @param mixed[] $context
@@ -98,47 +110,62 @@ class Logger extends AbstractLogger
      */
     protected static function interpolate(string $message, array $context = []): string
     {
-        $replace = [];
+        return preg_replace_callback(
+            self::REGEX_PLACEHOLDER,
+            static fn (array $match): string => array_key_exists($match[1], $context)
+                ? self::stringify($context[$match[1]])
+                : $match[0],
+            $message
+        ) ?? $message;
+    }
 
-        foreach ($context as $key => $val) {
-            if (!preg_match(self::REGEX_KEY_NAME, (string) $key)) {
-                continue;
-            }
+    /**
+     * PSR-3 §1.3: a context value must never throw nor raise an error.
+     */
+    private static function stringify(mixed $val): string
+    {
+        return match (true) {
+            is_object($val) => self::stringifyObject($val),
+            is_array($val) => json_encode(self::normalize($val)) ?: sprintf('[array(%d)]', count($val)),
+            is_bool($val) => $val ? '[true]' : '[false]',
+            is_null($val) => '[null]',
+            // Casting NAN to string raises a warning since PHP 8.5.
+            is_float($val) && is_nan($val) => 'NAN',
+            is_scalar($val) => (string) $val,
+            default => sprintf('[%s]', gettype($val)),
+        };
+    }
 
-            if (is_object($val)) {
-                if ($val instanceof Throwable) {
-                    $val = sprintf('[exception %s: %s]', get_class($val), $val->getMessage());
-                } elseif ($val instanceof Stringable) {
-                    try {
-                        $val = (string) $val;
-                    } catch (Throwable) {
-                        // PSR-3 §1.3: a context value must never throw.
-                        $val = sprintf('[object %s]', get_class($val));
-                    }
-                } elseif ($val instanceof DateTimeInterface) {
-                    $val = $val->format(DateTimeInterface::RFC3339);
-                } else {
-                    $val = sprintf('[object %s]', get_class($val));
-                }
-            } elseif (is_array($val)) {
-                $encoded = json_encode($val);
-                $val = $encoded !== false ? $encoded : sprintf('[array(%d)]', count($val));
-            } elseif (is_bool($val)) {
-                $val = ($val ? '[true]' : '[false]');
-            } elseif (is_null($val)) {
-                $val = strval('[null]');
-            } elseif (is_float($val) && is_nan($val)) {
-                // Casting NAN to string raises a warning since PHP 8.5.
-                $val = strval('NAN');
-            } elseif (is_scalar($val)) {
-                $val = (string) $val;
-            } else {
-                $val = sprintf('[%s]', gettype($val));
-            }
-
-            $replace['{' . $key . '}'] = $val;
+    private static function stringifyObject(object $val): string
+    {
+        try {
+            return match (true) {
+                $val instanceof Throwable => sprintf('[exception %s: %s]', get_debug_type($val), $val->getMessage()),
+                $val instanceof Stringable => (string) $val,
+                $val instanceof DateTimeInterface => $val->format(DateTimeInterface::RFC3339),
+                $val instanceof UnitEnum => get_debug_type($val) . '::' . $val->name,
+                default => sprintf('[object %s]', get_debug_type($val)),
+            };
+        } catch (Throwable) {
+            return sprintf('[object %s]', get_debug_type($val));
         }
+    }
 
-        return strtr($message, $replace);
+    /**
+     * Values that JSON would refuse, or detail, are rendered as a value on its own: the content
+     * of an object is never written to the log.
+     *
+     * @param mixed[] $values
+     *
+     * @return mixed[]
+     */
+    private static function normalize(array $values, int $depth = 1): array
+    {
+        return array_map(static fn (mixed $val): mixed => match (true) {
+            is_array($val) && $depth < self::MAX_DEPTH => self::normalize($val, $depth + 1),
+            is_array($val) => sprintf('[array(%d)]', count($val)),
+            is_object($val), is_resource($val), is_float($val) && !is_finite($val) => self::stringify($val),
+            default => $val,
+        }, $values);
     }
 }
