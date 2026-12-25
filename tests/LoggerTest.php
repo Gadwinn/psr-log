@@ -378,4 +378,128 @@ final class LoggerTest extends TestCase
         $this->assertSame('broadcast', $this->captured[0]['message']);
         $this->assertSame('broadcast', $secondCapture[0]['message']);
     }
+
+    public function testAnOutputThatFailsDoesNotPreventTheOthers(): void
+    {
+        $failing = new class implements LogOutputInterface {
+            public function writeLog($level, string $message, array $context = []): void
+            {
+                throw new \RuntimeException('disk full');
+            }
+        };
+        $errorLog = (string) tempnam(sys_get_temp_dir(), 'log-test-');
+        $previous = ini_set('error_log', $errorLog);
+
+        try {
+            (new Logger(LogLevel::INFO, [$failing, $this->createSpy()]))->info('kept');
+
+            $this->assertSame('kept', $this->captured[0]['message']);
+            $this->assertStringContainsString('disk full', (string) file_get_contents($errorLog));
+        } finally {
+            ini_set('error_log', (string) $previous);
+            unlink($errorLog);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Hostile context values
+    // -------------------------------------------------------------------------
+
+    public function testAValueInAnArrayNeverThrows(): void
+    {
+        $throwing = new class implements \JsonSerializable, \Stringable {
+            public function jsonSerialize(): mixed
+            {
+                throw new \RuntimeException('boom');
+            }
+
+            public function __toString(): string
+            {
+                throw new \RuntimeException('boom');
+            }
+        };
+
+        $logger = new Logger(LogLevel::DEBUG, [$this->createSpy()]);
+        $logger->info('{list}', ['list' => [$throwing, NAN], 'unused' => [$throwing]]);
+
+        $this->assertStringContainsString('[object ', $this->captured[0]['message']);
+        $this->assertStringContainsString('"NAN"', $this->captured[0]['message']);
+    }
+
+    public function testTheContentOfAnObjectIsNeverDisclosed(): void
+    {
+        $user = new class {
+            public string $password = 'hash123';
+        };
+
+        $logger = new Logger(LogLevel::DEBUG, [$this->createSpy()]);
+        $logger->info('{user} {users}', ['user' => $user, 'users' => ['deep' => [$user]]]);
+
+        $this->assertStringNotContainsString('hash123', $this->captured[0]['message']);
+        $this->assertStringContainsString('{"deep":["[object ', $this->captured[0]['message']);
+    }
+
+    public function testAnArrayReferringToItselfIsCut(): void
+    {
+        $array = ['a' => 1];
+        $array['self'] = &$array;
+
+        $logger = new Logger(LogLevel::DEBUG, [$this->createSpy()]);
+        $logger->info('{array}', ['array' => $array]);
+
+        $this->assertStringContainsString('"[array(2)]"', $this->captured[0]['message']);
+    }
+
+    public function testValuesTheMessageDoesNotReferToAreNotConverted(): void
+    {
+        $spy = new class implements \Stringable {
+            public int $calls = 0;
+
+            public function __toString(): string
+            {
+                return (string) ++$this->calls;
+            }
+        };
+
+        (new Logger(LogLevel::DEBUG, [$this->createSpy()]))->info('nothing', ['spy' => $spy]);
+
+        $this->assertSame(0, $spy->calls);
+    }
+
+    public function testAValueIsNotInterpolatedAgain(): void
+    {
+        $logger = new Logger(LogLevel::DEBUG, [$this->createSpy()]);
+        $logger->info('{a} {b}', ['a' => '{b}', 'b' => 'secret']);
+
+        $this->assertSame('{b} secret', $this->captured[0]['message']);
+    }
+
+    public function testAnEnumIsNamed(): void
+    {
+        (new Logger(LogLevel::DEBUG, [$this->createSpy()]))->info('{a} {b}', [
+            'a' => \Random\IntervalBoundary::ClosedOpen,
+            'b' => [\Random\IntervalBoundary::OpenOpen, true, null],
+        ]);
+
+        $this->assertSame(
+            'Random\IntervalBoundary::ClosedOpen ["Random\\\\IntervalBoundary::OpenOpen",true,null]',
+            $this->captured[0]['message']
+        );
+    }
+
+    public function testTheReportOfAFailedOutputStaysOnOneLine(): void
+    {
+        $file = (string) tempnam(sys_get_temp_dir(), 'log-test-');
+        $previous = ini_set('error_log', $file);
+        $output = $this->createStub(\G\Log\Output\LogOutputInterface::class);
+        $output->method('writeLog')->willThrowException(new \RuntimeException("disk\nforged"));
+
+        try {
+            (new Logger(LogLevel::DEBUG, [$output]))->info('message');
+            $this->assertCount(1, (array) file($file));
+        } finally {
+            ini_set('error_log', (string) $previous);
+            unlink($file);
+        }
+    }
 }
